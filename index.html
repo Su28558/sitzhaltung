@@ -1,26 +1,30 @@
-<!-- Filename: posture-assistant.html -->
+<!-- Filename: coffee-motivation.html -->
 <!--
 Kurzinfo:
 - Diese App läuft komplett lokal im Browser (Datenschutz: kein Upload!).
-- Erkennt mit MediaPipe PoseLandmarker deine Sitzhaltung und Kopfhaltung.
-- Warnt dich akustisch und visuell, wenn du zusammensackst oder den Kopf schief/vorwärts hältst.
-- Steuerung: Start/Stop Kamera, Ton an/aus, Sensitivität per Slider.
+- Motivations-Kaffee-Timer für die Arbeit: nach einstellbarer Zeitspanne zeigt sie lustige Animationen oder motivierende Sprüche.
+- Steuerung: Timer starten/stoppen, Pause-Sound an/aus, Timer-Länge anpassen.
+- Perfekt für kleine Pausen zwischendurch.
 -->
 
 <!DOCTYPE html>
 <html lang="de">
 <head>
   <meta charset="UTF-8">
-  <title>Posture Assistant</title>
+  <title>Motivations-Kaffee-Timer</title>
   <style>
     body {
       font-family: sans-serif;
-      background: #f7f7f7;
+      background: #fffbe6;
       margin: 0;
       display: flex;
       flex-direction: column;
       align-items: center;
-      padding: 1rem;
+      padding: 2rem;
+      text-align: center;
+    }
+    h1 {
+      color: #d2691e;
     }
     #controls {
       margin: 1rem 0;
@@ -31,215 +35,119 @@ Kurzinfo:
       justify-content: center;
     }
     button, input[type=range] {
-      padding: 0.5rem;
+      padding: 0.5rem 1rem;
       font-size: 1rem;
+      border-radius: 6px;
+      border: 1px solid #d2691e;
+      background: #fff;
+      cursor: pointer;
     }
     #status {
-      margin: 1rem;
+      margin: 1rem 0;
       font-weight: bold;
-      font-size: 1.2rem;
+      font-size: 1.3rem;
+      min-height: 2rem;
     }
-    #videoWrapper {
-      position: relative;
-      width: 640px;
-      max-width: 95vw;
+    #animation {
+      font-size: 3rem;
+      margin-top: 2rem;
+      min-height: 4rem;
     }
-    video, canvas {
-      width: 100%;
-      border-radius: 8px;
-    }
-    #overlay {
-      position: absolute;
-      left: 0;
-      top: 0;
-      z-index: 2;
-      pointer-events: none;
-    }
-    .ok { color: green; }
-    .warn { color: red; }
-    #help {
-      margin-top: 1rem;
+    label {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
       font-size: 0.9rem;
-      color: #555;
     }
   </style>
 </head>
 <body>
-  <h1>Posture Assistant</h1>
+  <h1>Motivations-Kaffee-Timer ☕</h1>
   <div id="controls">
-    <button id="startBtn">Kamera starten</button>
-    <button id="stopBtn" disabled>Kamera stoppen</button>
+    <button id="startBtn">Timer starten</button>
+    <button id="stopBtn" disabled>Timer stoppen</button>
     <button id="muteBtn">Ton aus</button>
     <label>
-      Rücken-Sensitivität
-      <input id="tiltSlider" type="range" min="5" max="30" value="12">
-    </label>
-    <label>
-      Kopf-Sensitivität
-      <input id="headSlider" type="range" min="5" max="30" value="15">
+      Timer-Länge (Minuten)
+      <input id="timerRange" type="range" min="1" max="60" value="25">
+      <span id="timerValue">25</span> min
     </label>
   </div>
-  <div id="status" aria-live="polite">Bitte Kamera starten…</div>
-  <div id="videoWrapper">
-    <video id="video" autoplay playsinline muted></video>
-    <canvas id="overlay"></canvas>
-  </div>
-  <div id="help">Hinweis: Video wird nur lokal verarbeitet. Keine Datenübertragung.</div>
+  <div id="status">Bereit für eine Pause!</div>
+  <div id="animation"></div>
 
-  <!-- MediaPipe Tasks Vision (PoseLandmarker) -->
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/vision_bundle.js"></script>
   <script>
-    // UI Elemente
-    const video = document.getElementById('video');
-    const canvas = document.getElementById('overlay');
-    const ctx = canvas.getContext('2d');
-    const statusEl = document.getElementById('status');
     const startBtn = document.getElementById('startBtn');
     const stopBtn = document.getElementById('stopBtn');
     const muteBtn = document.getElementById('muteBtn');
-    const tiltSlider = document.getElementById('tiltSlider');
-    const headSlider = document.getElementById('headSlider');
+    const timerRange = document.getElementById('timerRange');
+    const timerValue = document.getElementById('timerValue');
+    const statusEl = document.getElementById('status');
+    const animEl = document.getElementById('animation');
+
+    let muted = false;
+    let timerId = null;
+    let timeMinutes = parseInt(timerRange.value);
+
+    const motivs = [
+      "Kaffeezeit! ☕☀️",
+      "Kurze Pause – du hast es verdient! 🌟",
+      "Stretch dich mal! 🤸",
+      "Mini-Tanzrunde gefällig? 💃🕺",
+      "Atme tief ein… und aus… 😌",
+      "Motivation incoming! 🚀",
+      "Lächeln nicht vergessen 😁",
+      "Zeit für ein Meme! 🐱",
+      "Du rockst! 🎉"
+    ];
 
     // Audio
-    let muted = false;
     let audioCtx;
     function beep() {
       if (muted) return;
       if (!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)();
       const osc = audioCtx.createOscillator();
       osc.type = "sine";
-      osc.frequency.value = 880;
+      osc.frequency.value = 440;
       const gain = audioCtx.createGain();
-      gain.gain.value = 0.1;
+      gain.gain.value = 0.2;
       osc.connect(gain).connect(audioCtx.destination);
       osc.start();
-      osc.stop(audioCtx.currentTime + 0.2);
+      osc.stop(audioCtx.currentTime + 0.5);
     }
 
-    // Kamera
-    let stream = null;
-    startBtn.onclick = async () => {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480}});
-        video.srcObject = stream;
-        startBtn.disabled = true;
-        stopBtn.disabled = false;
-        running = true;
-        loop();
-      } catch(e) {
-        statusEl.textContent = "Kamera-Fehler: " + e.message;
-      }
+    timerRange.oninput = () => {
+      timeMinutes = parseInt(timerRange.value);
+      timerValue.textContent = timeMinutes;
     };
-    stopBtn.onclick = () => {
-      if (stream) {
-        stream.getTracks().forEach(t=>t.stop());
-        stream = null;
-      }
-      startBtn.disabled = false;
-      stopBtn.disabled = true;
-      running = false;
-      statusEl.textContent = "Kamera gestoppt.";
-      ctx.clearRect(0,0,canvas.width,canvas.height);
-    };
+
     muteBtn.onclick = () => {
       muted = !muted;
       muteBtn.textContent = muted? "Ton an":"Ton aus";
     };
 
-    // Pose Landmarker Setup
-    let poseLandmarker;
-    let running = false;
-    let lastBadTime = 0;
-    let badPosture = false;
-    let lastBeep = 0;
+    startBtn.onclick = () => {
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      statusEl.textContent = `Timer läuft: ${timeMinutes} Minuten`;
+      timerId = setTimeout(triggerPause, timeMinutes*60*1000);
+    };
 
-    async function initPose() {
-      const vision = await FilesetResolver.forVisionTasks(
-        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm"
-      );
-      poseLandmarker = await PoseLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task`
-        },
-        runningMode: "VIDEO",
-        numPoses: 1
-      });
-    }
-    initPose();
+    stopBtn.onclick = () => {
+      clearTimeout(timerId);
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      statusEl.textContent = "Timer gestoppt.";
+      animEl.textContent = "";
+    };
 
-    // Posture Bewertung
-    function evaluatePose(landmarks) {
-      if (!landmarks || landmarks.length===0) return {ok:false, reason:"Keine Person erkannt"};
-      const lm = landmarks[0];
-      const lShoulder = lm[11];
-      const rShoulder = lm[12];
-      const lHip = lm[23];
-      const rHip = lm[24];
-      const nose = lm[0];
-
-      // Mittelpunkt Schulter/Hüfte
-      const midShoulder = {x:(lShoulder.x+rShoulder.x)/2, y:(lShoulder.y+rShoulder.y)/2};
-      const midHip = {x:(lHip.x+rHip.x)/2, y:(lHip.y+rHip.y)/2};
-      const v = {x: midShoulder.x-midHip.x, y: midShoulder.y-midHip.y};
-      const tiltDeg = Math.abs(Math.atan2(v.x,v.y)*180/Math.PI);
-
-      // Kopfneigung: approximiert über Ohren oder über Roll-Wert aus landmarks (hier: Differenz linkes Ohr/rechtes Ohr y)
-      const lEar = lm[7];
-      const rEar = lm[8];
-      const earDiff = (lEar && rEar)? (lEar.y - rEar.y):0;
-      const rollDeg = Math.abs(Math.atan2(earDiff, (lEar.x-rEar.x))*180/Math.PI);
-
-      // Kopf vorwärts: Nase relativ zur Schulterlinie
-      const shoulderDist = Math.hypot(lShoulder.x-rShoulder.x, lShoulder.y-rShoulder.y);
-      const headOffset = Math.abs(nose.x-midShoulder.x)/shoulderDist;
-
-      const tiltTh = parseInt(tiltSlider.value);
-      const headTh = parseInt(headSlider.value);
-
-      let reason=null;
-      if (tiltDeg > tiltTh) reason = "Oberkörper schief ("+tiltDeg.toFixed(1)+"°)";
-      if (rollDeg > headTh) reason = "Kopf schief ("+rollDeg.toFixed(1)+"°)";
-      if (headOffset>0.18) reason = "Kopf nach vorne";
-
-      return {ok: !reason, reason};
-    }
-
-    async function loop() {
-      if (!running || !poseLandmarker) {requestAnimationFrame(loop); return;}
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      const results = poseLandmarker.detectForVideo(video, performance.now());
-      ctx.clearRect(0,0,canvas.width,canvas.height);
-      if (results.landmarks && results.landmarks.length>0) {
-        // zeichne keypoints
-        for (const pt of results.landmarks[0]) {
-          ctx.beginPath();
-          ctx.arc(pt.x*canvas.width, pt.y*canvas.height, 4, 0, 2*Math.PI);
-          ctx.fillStyle="rgba(0,200,0,0.6)";
-          ctx.fill();
-        }
-        const evalRes = evaluatePose(results.landmarks);
-        if (evalRes.ok) {
-          statusEl.textContent = "Sitzhaltung gut";
-          statusEl.className = "ok";
-          badPosture=false;
-        } else {
-          if (!badPosture) lastBadTime=performance.now();
-          badPosture=true;
-          if (performance.now()-lastBadTime>1000) {
-            statusEl.textContent = "Bitte aufrichten: "+evalRes.reason;
-            statusEl.className = "warn";
-            if (performance.now()-lastBeep>1200) {
-              beep();
-              lastBeep=performance.now();
-            }
-          }
-        }
-      } else {
-        statusEl.textContent="Keine Person erkannt";
-        statusEl.className="warn";
-      }
-      requestAnimationFrame(loop);
+    function triggerPause() {
+      const msg = motivs[Math.floor(Math.random()*motivs.length)];
+      animEl.textContent = msg;
+      statusEl.textContent = "Zeit für eine Mini-Pause!";
+      beep();
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
     }
   </script>
 </body>
