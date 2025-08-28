@@ -1,260 +1,797 @@
-<!-- Filename: posture-assistant.html -->
-<!DOCTYPE html>
+<!--
+Filename: posture-assistant.html
+
+Beschreibung / Kurzanleitung:
+Öffne diese Datei lokal in Chrome oder Firefox. Erlaube die Kamera und klicke "Kamera starten".
+Die App kombiniert MoveNet (Körperpose) + MediaPipe Face Mesh (Face Landmarker) und erkennt:
+ - Rumpf-Neigung (Tilt) aus Schulter/Hüfte
+ - Kopfvor- / -seitneigung (Pitch / Roll) aus Face-Landmarks
+ - Kopfvorstoß (Nase relativ zur Schultermitte)
+Bei schlechter Haltung (konfigurierbare Schwellen) erfolgt nach Debounce eine akustische Warnung (Piepton)
+und ein rotes Overlay. Alles bleibt lokal (keine Uploads). Einstellungen werden in localStorage gespeichert.
+
+Hinweis zu CDN & Fallback:
+- Die App lädt TensorFlow.js + PoseDetection (MoveNet) und MediaPipe FaceMesh via CDN.
+- Falls eines der CDNs blockiert ist oder nicht lädt, zeigt die App eine Meldung; MoveNet kann weiterhin (wenn geladen) allein arbeiten.
+-->
+
+<!doctype html>
 <html lang="de">
 <head>
-  <meta charset="UTF-8">
-  <title>Posture Assistant</title>
-  <!-- Kurzhilfe: 
-       1. "Kamera starten" klicken → Webcam-Bild + Pose-Overlay.
-       2. App meldet akustisch & visuell, wenn Haltung schlecht.
-       3. Schieberegler: Sensitivität ändern. Ton mit Schalter stumm. 
-       4. Datenschutzhinweis: Alles läuft lokal im Browser, keine Übertragung. 
-  -->
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Posture Assistant — MoveNet + Face Landmarker</title>
+
   <style>
-    body {
-      font-family: sans-serif;
-      background: #f4f4f4;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      padding: 1em;
+    :root{
+      --bg:#081126; --card:#071022; --accent:#06b6d4; --good:#16a34a; --bad:#ef4444; --muted:#9fb0c7;
+      font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+      color: #e6eef6;
     }
-    #videoWrapper {
-      position: relative;
-      display: inline-block;
-    }
-    video, canvas {
-      border-radius: 8px;
-      max-width: 640px;
-      width: 100%;
-    }
-    canvas {
-      position: absolute;
-      top: 0; left: 0;
-    }
-    #controls {
-      margin-top: 1em;
-      display: flex;
-      flex-direction: column;
-      gap: 0.5em;
-      width: 100%;
-      max-width: 640px;
-    }
-    label { display: flex; justify-content: space-between; }
-    button, input[type=checkbox] { cursor: pointer; }
-    #status { font-weight: bold; margin-top: 0.5em; }
+    html,body{height:100%;margin:0;background:linear-gradient(180deg,#071227 0%, #071827 100%);}
+    .container{max-width:1100px;margin:18px auto;padding:18px;display:grid;grid-template-columns:1fr 360px;gap:18px}
+    header{grid-column:1/-1;display:flex;align-items:center;gap:12px}
+    h1{margin:0;font-size:1.1rem}
+    .viewer{position:relative;border-radius:12px;overflow:hidden;background:#000;box-shadow:0 6px 30px rgba(0,0,0,0.6)}
+    video#video{display:block;width:100%;height:auto;transform:scaleX(-1)} /* Mirror für Nutzer */
+    canvas#overlay{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}
+    .panel{background:var(--card);padding:16px;border-radius:12px;box-shadow:0 6px 20px rgba(2,6,23,0.6)}
+    .controls{display:flex;flex-direction:column;gap:10px}
+    button{background:var(--accent);border:none;color:#022;padding:8px 12px;border-radius:8px;cursor:pointer;font-weight:700}
+    button.secondary{background:transparent;border:1px solid rgba(255,255,255,0.06);color:var(--muted);font-weight:600}
+    label{font-size:0.88rem;color:var(--muted);display:flex;justify-content:space-between;align-items:center}
+    input[type=range]{width:100%}
+    .status{padding:8px;border-radius:8px;background:rgba(255,255,255,0.02);color:var(--muted);font-size:0.95rem}
+    .muted{color:var(--muted)}
+    .help{font-size:0.82rem;color:var(--muted);line-height:1.2}
+    footer{grid-column:1/-1;margin-top:8px;color:var(--muted);font-size:0.82rem;text-align:center}
+    .danger{color:var(--bad)}
+    .good{color:var(--good)}
+    @media (max-width:900px){ .container{grid-template-columns:1fr;padding:12px} .panel{order:2} }
   </style>
+
+  <!-- Lade Bibliotheken via CDN -->
+  <!-- TensorFlow.js core + WebGL backend -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.22.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl@3.22.0/dist/tfjs-backend-webgl.min.js"></script>
+
+  <!-- Pose Detection (MoveNet) -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@0.0.7/dist/pose-detection.min.js"></script>
+
+  <!-- MediaPipe Face Mesh (Face Landmarker) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+
 </head>
 <body>
-  <h1>Posture Assistant</h1>
-  <div id="videoWrapper">
-    <video id="video" autoplay playsinline muted></video>
-    <canvas id="overlay"></canvas>
+  <div class="container" role="main">
+    <header>
+      <div>
+        <h1>Posture Assistant</h1>
+        <div class="muted">MoveNet + Face Landmarker — lokal im Browser • Datenschutzfreundlich</div>
+      </div>
+    </header>
+
+    <section class="viewer" aria-label="Video Anzeige">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="overlay" aria-hidden="true"></canvas>
+
+      <div style="position:absolute;left:12px;top:12px;padding:8px;border-radius:8px;background:rgba(2,6,23,0.6);color:var(--muted);font-size:0.9rem;">
+        <span id="camIndicator">Kamera: Aus</span><br/>
+        <span id="quality" class="muted">Qualität: —</span>
+      </div>
+    </section>
+
+    <aside class="panel" aria-label="Steuerung & Einstellungen">
+      <div class="controls" role="region">
+        <div style="display:flex;gap:8px">
+          <button id="startBtn">Kamera starten</button>
+          <button id="stopBtn" class="secondary" disabled>Kamera stoppen</button>
+        </div>
+
+        <div style="display:flex;gap:8px;align-items:center;justify-content:space-between">
+          <div>
+            <label for="muteBtn">Ton</label>
+            <button id="muteBtn" aria-pressed="false">Laut</button>
+          </div>
+          <div class="muted">Beep alle <span id="beepIntervalLabel">1200</span> ms</div>
+        </div>
+
+        <div>
+          <label>Neigung (Tilt °) <span id="tiltValue">12°</span></label>
+          <input id="tiltRange" type="range" min="6" max="30" step="1" value="12">
+        </div>
+
+        <div>
+          <label>Kopf-Roll (seitlich) <span id="rollValue">10°</span></label>
+          <input id="rollRange" type="range" min="4" max="30" step="1" value="10">
+        </div>
+
+        <div>
+          <label>Kopf-Pitch (vor/auf) <span id="pitchValue">14°</span></label>
+          <input id="pitchRange" type="range" min="6" max="30" step="1" value="14">
+        </div>
+
+        <div>
+          <label>Kopfvorstoß (rel. Schulter) <span id="headValue">0.18</span></label>
+          <input id="headRange" type="range" min="6" max="40" step="1" value="18">
+        </div>
+
+        <div>
+          <label>Debounce (ms) <span id="debounceValue">1000</span></label>
+          <input id="debounceRange" type="range" min="200" max="3000" step="100" value="1000">
+        </div>
+
+        <div>
+          <label>Beep Intervall (ms)</label>
+          <input id="beepIntervalRange" type="range" min="400" max="3000" step="100" value="1200">
+        </div>
+
+        <div style="display:flex;gap:8px">
+          <button id="calibrateBtn" class="secondary">Kalibrieren (5s)</button>
+          <button id="resetBtn" class="secondary">Einstellungen reset</button>
+        </div>
+
+        <div style="height:8px"></div>
+
+        <div id="statusText" class="status">Status: Inaktiv</div>
+        <div id="extraInfo" class="help">Datenschutzhinweis: Video & Keypoints werden nur lokal verarbeitet — keine Uploads.</div>
+      </div>
+    </aside>
+
+    <footer>
+      <div id="modelStatus" class="muted">Modelle: nicht geladen</div>
+    </footer>
   </div>
-
-  <div id="controls">
-    <button id="startBtn">Kamera starten</button>
-    <button id="stopBtn" disabled>Kamera stoppen</button>
-
-    <label>
-      Ton an/aus
-      <input type="checkbox" id="muteToggle" checked>
-    </label>
-
-    <label>
-      Tilt-Schwelle (Grad):
-      <input type="range" id="tiltSlider" min="5" max="25" value="12">
-      <span id="tiltVal">12</span>
-    </label>
-
-    <label>
-      Kopf-nach-vorn-Schwelle:
-      <input type="range" id="headSlider" min="0.1" max="0.4" step="0.01" value="0.18">
-      <span id="headVal">0.18</span>
-    </label>
-
-    <div id="status">Status: Warten auf Kamera…</div>
-    <div style="font-size:0.8em;color:#555">Hinweis: Video wird nur lokal verarbeitet – keine Übertragung.</div>
-  </div>
-
-  <!-- TensorFlow.js + PoseDetection Plugin -->
-  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose"></script>
 
   <script>
-    // ====== Globale Variablen ======
-    let video = document.getElementById('video');
-    let canvas = document.getElementById('overlay');
-    let ctx = canvas.getContext('2d');
-    let detector = null;
-    let running = false;
-    let animationId = null;
+  /**************************************************************************
+   * Posture Assistant — MoveNet + MediaPipe Face Mesh
+   * Deutsch kommentiert
+   *
+   * Wesentliche Punkte:
+   * - MoveNet (pose-detection) für Schultern/Hüfte (Rumpf-Tilt + Schultermitte)
+   * - MediaPipe FaceMesh für feine Head-Angles (Roll + Pitch) und präzise Nose-Position
+   * - Debounce-Logik; akustischer Beep via WebAudio; Einstellungen in localStorage.
+   *
+   * Hinweise: Sollte ein CDN nicht geladen werden, wird eine Meldung angezeigt.
+   **************************************************************************/
 
-    let mute = false;
-    let tiltThreshold = 12;
-    let headThreshold = 0.18;
-    let debounceMs = 1000;
-    let beepInterval = 1200;
+  (function(){
+    // -------------------------
+    // Defaults & State
+    // -------------------------
+    const LS_KEY = 'posture-assistant-v2-settings';
+    const DEFAULTS = {
+      tiltThresholdDeg: 12,
+      rollThresholdDeg: 10,
+      pitchThresholdDeg: 14,
+      headThresholdNorm: 0.18,
+      debounceMs: 1000,
+      beepInterval: 1200
+    };
 
-    let lastBadTime = 0;
-    let lastBeep = 0;
+    const state = {
+      settings: Object.assign({}, DEFAULTS),
+      video: null,
+      overlay: null,
+      ctx: null,
+      stream: null,
+      detector: null,            // MoveNet detector
+      faceMesh: null,           // MediaPipe FaceMesh instance
+      latestFaceLandmarks: null,// aktuellste FaceMesh-Ergebnisse (array of landmarks)
+      running: false,
+      lastBadSince: 0,
+      lastBeepAt: 0,
+      calibration: null,
+      skipFrames: 0,
+      frameCounter: 0,
+      audioCtx: null,
+      muted: false
+    };
 
-    // AudioContext für Beep
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-    const audioCtx = new AudioContext();
+    // UI elements
+    const els = {
+      startBtn: null, stopBtn: null, muteBtn: null,
+      tiltRange: null, tiltValue: null,
+      rollRange: null, rollValue: null,
+      pitchRange: null, pitchValue: null,
+      headRange: null, headValue: null,
+      debounceRange: null, debounceValue: null,
+      beepIntervalRange: null, beepIntervalLabel: null,
+      calibrateBtn: null, resetBtn: null,
+      statusText: null, camIndicator: null, quality: null, modelStatus: null
+    };
 
-    function playBeep() {
-      if (mute) return;
-      const now = audioCtx.currentTime;
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(880, now);
-      gain.gain.setValueAtTime(0.2, now);
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
-      osc.start(now);
-      osc.stop(now + 0.15);
+    // -------------------------
+    // Utility
+    // -------------------------
+    function saveSettings(){
+      try{ localStorage.setItem(LS_KEY, JSON.stringify(state.settings)); } catch(e){}
+    }
+    function loadSettings(){
+      try{
+        const raw = localStorage.getItem(LS_KEY);
+        if(raw) state.settings = Object.assign({}, DEFAULTS, JSON.parse(raw));
+      }catch(e){}
     }
 
-    // ====== Kamera Start/Stop ======
-    async function startCamera() {
-      try {
-        let stream = await navigator.mediaDevices.getUserMedia({ video: true });
-        video.srcObject = stream;
-        await video.play();
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        document.getElementById("status").innerText = "Kamera läuft… Lade Modell…";
-        await loadModel();
-        running = true;
-        loop();
-        document.getElementById("startBtn").disabled = true;
-        document.getElementById("stopBtn").disabled = false;
-      } catch (e) {
-        document.getElementById("status").innerText = "Fehler: Kamera nicht verfügbar.";
-        console.error(e);
+    function updateUIFromSettings(){
+      els.tiltRange.value = state.settings.tiltThresholdDeg;
+      els.tiltValue.textContent = state.settings.tiltThresholdDeg + '°';
+      els.rollRange.value = state.settings.rollThresholdDeg;
+      els.rollValue.textContent = state.settings.rollThresholdDeg + '°';
+      els.pitchRange.value = state.settings.pitchThresholdDeg;
+      els.pitchValue.textContent = state.settings.pitchThresholdDeg + '°';
+      els.headRange.value = Math.round(state.settings.headThresholdNorm*100);
+      els.headValue.textContent = state.settings.headThresholdNorm.toFixed(2);
+      els.debounceRange.value = state.settings.debounceMs;
+      els.debounceValue.textContent = state.settings.debounceMs;
+      els.beepIntervalRange.value = state.settings.beepInterval;
+      els.beepIntervalLabel.textContent = state.settings.beepInterval;
+      els.muteBtn.textContent = state.muted ? 'Stumm' : 'Laut';
+      els.muteBtn.setAttribute('aria-pressed', state.muted ? 'true' : 'false');
+    }
+
+    function setStatus(text, kind='neutral'){
+      // kind: neutral, good, bad, warn
+      const el = els.statusText;
+      el.textContent = 'Status: ' + text;
+      if(kind === 'bad'){ el.style.color = 'var(--bad)'; }
+      else if(kind === 'good'){ el.style.color = 'var(--good)'; }
+      else if(kind === 'warn'){ el.style.color = '#f59e0b'; }
+      else { el.style.color = 'var(--muted)'; }
+    }
+
+    function fitCanvas(){
+      const v = state.video;
+      const c = state.overlay;
+      if(!v || !c) return;
+      c.width = v.videoWidth;
+      c.height = v.videoHeight;
+      c.style.width = v.clientWidth + 'px';
+      c.style.height = v.clientHeight + 'px';
+    }
+
+    // -------------------------
+    // Audio (Beep)
+    // -------------------------
+    function ensureAudio(){
+      if(!state.audioCtx){
+        state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+    }
+    function beep(){
+      if(state.muted) return;
+      try{
+        ensureAudio();
+        const now = state.audioCtx.currentTime;
+        const o = state.audioCtx.createOscillator();
+        const g = state.audioCtx.createGain();
+        o.type = 'sine';
+        o.frequency.value = 880;
+        g.gain.value = 0.0001;
+        o.connect(g); g.connect(state.audioCtx.destination);
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.exponentialRampToValueAtTime(0.08, now + 0.02);
+        o.start(now);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+        o.stop(now + 0.2);
+      } catch(e){
+        console.warn('Beep failed', e);
       }
     }
 
-    function stopCamera() {
-      running = false;
-      if (animationId) cancelAnimationFrame(animationId);
-      let stream = video.srcObject;
-      if (stream) {
-        stream.getTracks().forEach(track => track.stop());
-        video.srcObject = null;
-      }
-      document.getElementById("status").innerText = "Kamera gestoppt.";
-      document.getElementById("startBtn").disabled = false;
-      document.getElementById("stopBtn").disabled = true;
+    // -------------------------
+    // Init UI & Bindings
+    // -------------------------
+    function bindUI(){
+      // get elements
+      els.startBtn = document.getElementById('startBtn');
+      els.stopBtn = document.getElementById('stopBtn');
+      els.muteBtn = document.getElementById('muteBtn');
+      els.tiltRange = document.getElementById('tiltRange'); els.tiltValue = document.getElementById('tiltValue');
+      els.rollRange = document.getElementById('rollRange'); els.rollValue = document.getElementById('rollValue');
+      els.pitchRange = document.getElementById('pitchRange'); els.pitchValue = document.getElementById('pitchValue');
+      els.headRange = document.getElementById('headRange'); els.headValue = document.getElementById('headValue');
+      els.debounceRange = document.getElementById('debounceRange'); els.debounceValue = document.getElementById('debounceValue');
+      els.beepIntervalRange = document.getElementById('beepIntervalRange'); els.beepIntervalLabel = document.getElementById('beepIntervalLabel');
+      els.calibrateBtn = document.getElementById('calibrateBtn'); els.resetBtn = document.getElementById('resetBtn');
+      els.statusText = document.getElementById('statusText'); els.camIndicator = document.getElementById('camIndicator');
+      els.quality = document.getElementById('quality'); els.modelStatus = document.getElementById('modelStatus');
+
+      // event listeners
+      els.startBtn.addEventListener('click', startCamera);
+      els.stopBtn.addEventListener('click', stopCamera);
+      els.muteBtn.addEventListener('click', ()=>{ state.muted = !state.muted; updateUIFromSettings(); });
+
+      els.tiltRange.addEventListener('input', ()=>{ state.settings.tiltThresholdDeg = Number(els.tiltRange.value); els.tiltValue.textContent = state.settings.tiltThresholdDeg + '°'; saveSettings(); });
+      els.rollRange.addEventListener('input', ()=>{ state.settings.rollThresholdDeg = Number(els.rollRange.value); els.rollValue.textContent = state.settings.rollThresholdDeg + '°'; saveSettings(); });
+      els.pitchRange.addEventListener('input', ()=>{ state.settings.pitchThresholdDeg = Number(els.pitchRange.value); els.pitchValue.textContent = state.settings.pitchThresholdDeg + '°'; saveSettings(); });
+      els.headRange.addEventListener('input', ()=>{ state.settings.headThresholdNorm = Number(els.headRange.value)/100; els.headValue.textContent = state.settings.headThresholdNorm.toFixed(2); saveSettings(); });
+      els.debounceRange.addEventListener('input', ()=>{ state.settings.debounceMs = Number(els.debounceRange.value); els.debounceValue.textContent = state.settings.debounceMs; saveSettings(); });
+      els.beepIntervalRange.addEventListener('input', ()=>{ state.settings.beepInterval = Number(els.beepIntervalRange.value); els.beepIntervalLabel.textContent = state.settings.beepInterval; saveSettings(); });
+
+      els.calibrateBtn.addEventListener('click', startCalibration);
+      els.resetBtn.addEventListener('click', ()=>{ localStorage.removeItem(LS_KEY); state.settings = Object.assign({}, DEFAULTS); updateUIFromSettings(); setStatus('Einstellungen zurückgesetzt'); });
     }
 
-    // ====== Modell laden ======
-    async function loadModel() {
-      try {
-        detector = await poseDetection.createDetector(poseDetection.SupportedModels.MoveNet, {
-          modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING
+    // -------------------------
+    // Kamera & Model Laden
+    // -------------------------
+    async function startCamera(){
+      if(state.running) return;
+      try{
+        const s = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'user'}, audio: false});
+        state.stream = s;
+        state.video = document.getElementById('video');
+        state.overlay = document.getElementById('overlay');
+        state.ctx = state.overlay.getContext('2d');
+        state.video.srcObject = s;
+        await state.video.play();
+        fitCanvas();
+        els.camIndicator.textContent = 'Kamera: Aktiv';
+        // tf backend
+        try{
+          await tf.setBackend('webgl');
+          await tf.ready();
+          console.info('TF Backend:', tf.getBackend());
+        } catch(e){
+          console.warn('TF WebGL backend nicht verfügbar, fallback', e);
+          try{ await tf.setBackend('cpu'); } catch(e){}
+        }
+        // Modelle laden
+        els.modelStatus.textContent = 'Modelle: Lade MoveNet + FaceMesh...';
+        await loadMoveNet();
+        await loadFaceMesh();
+        els.modelStatus.textContent = 'Modelle: geladen';
+        state.running = true;
+        state.frameCounter = 0;
+        requestAnimationFrame(loop);
+        setStatus('Läuft — warte auf Erkennung');
+        document.getElementById('startBtn').disabled = true;
+        document.getElementById('stopBtn').disabled = false;
+      } catch(e){
+        console.error('Kamera-Fehler', e);
+        setStatus('Fehler beim Zugriff auf Kamera — bitte Erlaubnis erteilen oder anderen Browser testen', 'warn');
+        els.camIndicator.textContent = 'Kamera: Fehler';
+      }
+    }
+
+    async function stopCamera(){
+      if(state.stream){
+        state.stream.getTracks().forEach(t=>t.stop());
+        state.stream = null;
+      }
+      state.running = false;
+      if(state.detector && state.detector.dispose) try{ state.detector.dispose(); } catch(e){}
+      if(state.faceMesh && state.faceMesh.close) try{ state.faceMesh.close(); } catch(e){}
+      state.detector = null;
+      state.faceMesh = null;
+      state.latestFaceLandmarks = null;
+      const v = document.getElementById('video');
+      if(v){ v.pause(); v.srcObject = null; }
+      setStatus('Inaktiv');
+      document.getElementById('startBtn').disabled = false;
+      document.getElementById('stopBtn').disabled = true;
+      // clear overlay
+      if(state.ctx && state.overlay){ state.ctx.clearRect(0,0,state.overlay.width,state.overlay.height); }
+      els.camIndicator.textContent = 'Kamera: Aus';
+    }
+
+    // Lade MoveNet Detector
+    async function loadMoveNet(){
+      try{
+        const model = poseDetection.SupportedModels.MoveNet;
+        const detectorConfig = {modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING, enableSmoothing: true};
+        state.detector = await poseDetection.createDetector(model, detectorConfig);
+        console.info('MoveNet geladen');
+      } catch(e){
+        console.error('MoveNet load error', e);
+        els.modelStatus.textContent = 'MoveNet: Fehler';
+        throw e;
+      }
+    }
+
+    // Lade MediaPipe FaceMesh (klassische API)
+    async function loadFaceMesh(){
+      try{
+        // FaceMesh aus CDN (MediaPipe)
+        const fm = new FaceMesh({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`});
+        fm.setOptions({
+          maxNumFaces: 1,
+          refineLandmarks: true,
+          minDetectionConfidence: 0.5,
+          minTrackingConfidence: 0.5
         });
-        document.getElementById("status").innerText = "Modell geladen. Haltung wird überwacht.";
-      } catch (e) {
-        console.error("Modell-Ladefehler", e);
-        document.getElementById("status").innerText = "Fehler beim Laden des Pose-Modells.";
+        fm.onResults(onFaceResults);
+        state.faceMesh = fm;
+        console.info('FaceMesh initialisiert');
+      } catch(e){
+        console.error('FaceMesh load error', e);
+        els.modelStatus.textContent = 'FaceMesh: Fehler';
+        // don't throw — MoveNet can still work
       }
     }
 
-    // ====== Loop ======
-    async function loop() {
-      if (!running) return;
-      animationId = requestAnimationFrame(loop);
+    // FaceMesh Ergebnisse callback
+    function onFaceResults(results){
+      // results.multiFaceLandmarks: array of landmarks (each has x,y,z normalized)
+      if(results && results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0){
+        state.latestFaceLandmarks = results.multiFaceLandmarks[0]; // array of {x,y,z}
+      } else {
+        state.latestFaceLandmarks = null;
+      }
+    }
 
-      if (!detector) return;
+    // -------------------------
+    // Haupt-Loop & Analyse
+    // -------------------------
+    async function loop(ts){
+      if(!state.running) return;
+      requestAnimationFrame(loop);
+      state.frameCounter++;
 
-      const poses = await detector.estimatePoses(video, { flipHorizontal: false });
+      // Skalierung/Performance: wir können Faceskips adaptiv implementieren (nicht zu aggressiv)
+      try{
+        const t0 = performance.now();
+        const poses = state.detector ? await state.detector.estimatePoses(state.video, {maxPoses: 2, flipHorizontal: true}) : [];
+        const t1 = performance.now();
+
+        // Manueller FaceMesh-Send (MediaPipe benötigt .send)
+        if(state.faceMesh){
+          try{
+            // send expects a video Image; flip not applied here (we keep same coords)
+            await state.faceMesh.send({image: state.video});
+          } catch(e){
+            console.warn('FaceMesh send failed', e);
+          }
+        }
+
+        analyzeFrame(poses);
+        const t2 = performance.now();
+        // adaptive skip heuristic
+        const inferenceTime = t1 - t0;
+        if(inferenceTime > 80) state.skipFrames = 2;
+        else if(inferenceTime > 45) state.skipFrames = 1;
+        else state.skipFrames = 0;
+      } catch(e){
+        console.error('Loop Fehler', e);
+      }
+    }
+
+    // Analyse: kombiniert MoveNet + FaceLandmarks
+    function analyzeFrame(poses){
+      const ctx = state.ctx;
+      const canvas = state.overlay;
+      if(!ctx || !canvas) return;
       ctx.clearRect(0,0,canvas.width,canvas.height);
 
-      if (!poses || poses.length === 0) {
-        document.getElementById("status").innerText = "Keine Person erkannt.";
+      // Quality check (brightness)
+      const bright = computeBrightness(state.video, 28);
+      els.quality.textContent = bright < 0.18 ? 'Beleuchtung schlecht — Qualität leidet' : 'Beleuchtung OK';
+      els.quality.style.color = bright < 0.18 ? 'var(--bad)' : '';
+
+      if(!poses || poses.length === 0){
+        setStatus('Keine Person erkannt', 'warn');
         return;
       }
 
-      let pose = poses[0];
-      let keypoints = {};
-      pose.keypoints.forEach(kp => { keypoints[kp.name] = kp; });
+      // Wähle größte Pose (bei mehreren Personen)
+      let primary = choosePrimaryPose(poses);
 
-      // nur wenn wichtige Punkte da sind
-      if (keypoints.leftShoulder && keypoints.rightShoulder && keypoints.leftHip && keypoints.rightHip && keypoints.nose) {
-        // Mittelpunkte
-        let midShoulder = {
-          x:(keypoints.leftShoulder.x + keypoints.rightShoulder.x)/2,
-          y:(keypoints.leftShoulder.y + keypoints.rightShoulder.y)/2
-        };
-        let midHip = {
-          x:(keypoints.leftHip.x + keypoints.rightHip.x)/2,
-          y:(keypoints.leftHip.y + keypoints.rightHip.y)/2
-        };
-        let v = {x: midShoulder.x - midHip.x, y: midShoulder.y - midHip.y};
-        let tilt = Math.abs(Math.atan2(v.x, v.y) * 180/Math.PI);
+      // Extrahiere benötigte Punkte (MoveNet liefert keypoints mit name)
+      const leftShoulder = findKeypoint(primary, 'left_shoulder') || findKeypoint(primary, 'leftShoulder');
+      const rightShoulder = findKeypoint(primary, 'right_shoulder') || findKeypoint(primary, 'rightShoulder');
+      const leftHip = findKeypoint(primary, 'left_hip') || findKeypoint(primary, 'leftHip');
+      const rightHip = findKeypoint(primary, 'right_hip') || findKeypoint(primary, 'rightHip');
+      const nosePose = findKeypoint(primary, 'nose');
 
-        let shoulderDist = Math.hypot(keypoints.leftShoulder.x - keypoints.rightShoulder.x,
-                                      keypoints.leftShoulder.y - keypoints.rightShoulder.y);
-        let offset = (keypoints.nose.x - midShoulder.x) / shoulderDist;
-
-        let badPosture = false;
-        if (tilt > tiltThreshold) badPosture = true;
-        if (Math.abs(offset) > headThreshold) badPosture = true;
-
-        if (badPosture) {
-          if (lastBadTime === 0) lastBadTime = performance.now();
-          if (performance.now() - lastBadTime > debounceMs) {
-            document.getElementById("status").innerText = "Bitte aufrichten!";
-            ctx.strokeStyle = "red";
-            if (performance.now() - lastBeep > beepInterval) {
-              playBeep();
-              lastBeep = performance.now();
-            }
-          }
-        } else {
-          document.getElementById("status").innerText = "Sitzhaltung gut.";
-          lastBadTime = 0;
-          ctx.strokeStyle = "green";
-        }
-
-        // Pose zeichnen
-        ctx.lineWidth = 3;
-        pose.keypoints.forEach(kp => {
-          if (kp.score > 0.3) {
-            ctx.beginPath();
-            ctx.arc(kp.x, kp.y, 4, 0, 2*Math.PI);
-            ctx.fillStyle = ctx.strokeStyle;
-            ctx.fill();
-          }
-        });
-        ctx.beginPath();
-        ctx.moveTo(midHip.x, midHip.y);
-        ctx.lineTo(midShoulder.x, midShoulder.y);
-        ctx.stroke();
+      if(!leftShoulder || !rightShoulder || !leftHip || !rightHip || !nosePose){
+        setStatus('Unvollständige Pose — mehr Licht/ganzer Oberkörper sichtbar', 'warn');
+        drawSkeleton(primary, ctx, '#999');
+        return;
       }
+
+      // Midpoints
+      const midShoulder = midpoint(leftShoulder, rightShoulder);
+      const midHip = midpoint(leftHip, rightHip);
+      const v = {x: midShoulder.x - midHip.x, y: midShoulder.y - midHip.y};
+      const tiltDeg = Math.abs(Math.atan2(v.x, v.y) * 180/Math.PI);
+
+      // Shoulder distance
+      const shoulderDist = Math.hypot(leftShoulder.x - rightShoulder.x, leftShoulder.y - rightShoulder.y) || 1;
+
+      // Head forward offset normalized
+      const headOffset = (nosePose.x - midShoulder.x) / shoulderDist;
+
+      // Face-landmarks based head orientation (if available)
+      let rollDeg = 0, pitchDeg = 0, faceAvailable = false;
+      const lm = state.latestFaceLandmarks;
+      if(lm && lm.length >= 468){
+        faceAvailable = true;
+        // Common FaceMesh indices: leftEye outer ~ 33, rightEye outer ~ 263, noseTip ~ 1
+        const idxLeftEye = 33, idxRightEye = 263, idxNose = 1;
+        const leftEye = lm[idxLeftEye], rightEye = lm[idxRightEye], nose = lm[idxNose];
+        // landmarks are normalized (x,y relative to image width/height)
+        // Convert to pixel coordinates
+        const w = canvas.width, h = canvas.height;
+        const le = {x: leftEye.x * w, y: leftEye.y * h, z: leftEye.z};
+        const re = {x: rightEye.x * w, y: rightEye.y * h, z: rightEye.z};
+        const no = {x: nose.x * w, y: nose.y * h, z: nose.z};
+
+        // Roll: Augenlinie
+        rollDeg = Math.atan2(re.y - le.y, re.x - le.x) * 180/Math.PI; // positive if right eye lower
+        rollDeg = Math.abs(rollDeg);
+
+        // Pitch approximation: vertical offset nose vs eye midpoint normalized by eye distance
+        const eyeMidY = (le.y + re.y)/2;
+        const eyeDist = Math.hypot(re.x - le.x, re.y - le.y) || 1;
+        pitchDeg = Math.atan2(no.y - eyeMidY, eyeDist) * 180/Math.PI;
+        pitchDeg = Math.abs(pitchDeg);
+
+        // For visualization/drawing we will use these pixel coords later
+        // Store for draw
+        state._facePixels = {le,re,no};
+      } else {
+        faceAvailable = false;
+        state._facePixels = null;
+      }
+
+      // Final decision: combine tilt (body) OR face angles OR head offset
+      const s = state.settings;
+      let tiltBad = tiltDeg > s.tiltThresholdDeg;
+      let rollBad = faceAvailable ? (rollDeg > s.rollThresholdDeg) : false;
+      let pitchBad = faceAvailable ? (pitchDeg > s.pitchThresholdDeg) : false;
+      let headForwardBad = Math.abs(headOffset) > s.headThresholdNorm;
+
+      // Calibration adjustment (if set) - simple neutral subtraction
+      if(state.calibration){
+        if(state.calibration.tiltAvg) tiltBad = tiltDeg - state.calibration.tiltAvg > (s.tiltThresholdDeg*0.5);
+        if(state.calibration.rollAvg && faceAvailable) rollBad = rollDeg - state.calibration.rollAvg > (s.rollThresholdDeg*0.5);
+      }
+
+      const anyBad = tiltBad || rollBad || pitchBad || headForwardBad;
+
+      // Debounce: nur warnen wenn kontinuierlich schlecht für debounceMs
+      const now = performance.now();
+      if(anyBad){
+        if(!state.lastBadSince) state.lastBadSince = now;
+      } else {
+        state.lastBadSince = 0;
+        state.lastBeepAt = 0;
+      }
+
+      const elapsedBad = state.lastBadSince ? (now - state.lastBadSince) : 0;
+      const shouldWarn = state.lastBadSince && elapsedBad >= s.debounceMs;
+
+      // Visuals: draw skeleton, face landmarks (if available), midlines
+      drawSkeleton(primary, ctx, anyBad ? 'rgba(239,68,68,0.95)' : 'rgba(34,197,94,0.95)');
+      drawMidlines(midShoulder, midHip, ctx);
+      if(state._facePixels) drawFaceDebug(state._facePixels, ctx, anyBad);
+
+      // Status text & beep
+      if(shouldWarn){
+        let msg = '';
+        if(tiltBad && (rollBad || pitchBad || headForwardBad)) msg = 'Rumpf & Kopf korrigieren';
+        else if(tiltBad) msg = 'Bitte Rumpf aufrichten';
+        else if(rollBad) msg = 'Kopf seitlich ausrichten';
+        else if(pitchBad) msg = 'Kopf nach hinten nehmen';
+        else if(headForwardBad) msg = 'Kopf zurücknehmen';
+        setStatus(msg, 'bad');
+        // beep interval
+        if(!state.muted && (now - state.lastBeepAt) > s.beepInterval){
+          beep();
+          state.lastBeepAt = now;
+        }
+      } else {
+        setStatus('Sitzhaltung gut', 'good');
+      }
+
+      // Draw diagnostics block
+      drawDiagnosticsBlock({tiltDeg, rollDeg, pitchDeg, headOffset, tiltBad, rollBad, pitchBad, headForwardBad});
     }
 
-    // ====== Event-Handler ======
-    document.getElementById("startBtn").addEventListener("click", () => {
-      audioCtx.resume(); // wichtig für AutoplayPolicy
-      startCamera();
+    // -------------------------
+    // Helpers: Pose utils & drawing
+    // -------------------------
+    function findKeypoint(pose, name){
+      if(!pose || !pose.keypoints) return null;
+      for(const k of pose.keypoints){
+        if(!k) continue;
+        const n = (k.name || k.part || '').toString().toLowerCase();
+        if(n === name || n === name.replace('_','')) return k;
+      }
+      return null;
+    }
+    function midpoint(a,b){ return {x:(a.x+b.x)/2, y:(a.y+b.y)/2}; }
+    function choosePrimaryPose(poses){
+      let best = null, bestArea = 0;
+      for(const p of poses){
+        const xs = p.keypoints.map(k=>k.x); const ys = p.keypoints.map(k=>k.y);
+        const area = (Math.max(...xs) - Math.min(...xs)) * (Math.max(...ys) - Math.min(...ys));
+        if(area > bestArea){ bestArea = area; best = p; }
+      }
+      return best || poses[0];
+    }
+
+    function drawSkeleton(pose, ctx, color){
+      if(!pose || !pose.keypoints) return;
+      ctx.save();
+      ctx.strokeStyle = color || '#6ee7b7';
+      ctx.fillStyle = color || '#6ee7b7';
+      ctx.lineWidth = 2;
+      // keypoints
+      for(const k of pose.keypoints){
+        if(k.score !== undefined && k.score < 0.2) continue;
+        ctx.beginPath();
+        ctx.arc(k.x, k.y, Math.max(2, (k.score||1)*4), 0, 2*Math.PI);
+        ctx.fill();
+      }
+      // basic skeleton lines (if parts have names)
+      const pairs = [
+        ['left_shoulder','right_shoulder'],
+        ['left_hip','right_hip'],
+        ['left_shoulder','left_hip'],
+        ['right_shoulder','right_hip'],
+        ['nose','left_eye'], ['nose','right_eye']
+      ];
+      for(const [a,b] of pairs){
+        const A = findKeypoint(pose, a), B = findKeypoint(pose, b);
+        if(A && B && (A.score||0) > 0.2 && (B.score||0) > 0.2){
+          ctx.beginPath(); ctx.moveTo(A.x, A.y); ctx.lineTo(B.x, B.y); ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    function drawMidlines(midShoulder, midHip, ctx){
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(midHip.x, midHip.y);
+      ctx.lineTo(midShoulder.x, midShoulder.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawFaceDebug(facePixels, ctx, bad){
+      ctx.save();
+      const color = bad ? 'rgba(239,68,68,0.95)' : 'rgba(34,197,94,0.95)';
+      ctx.fillStyle = color; ctx.strokeStyle = color; ctx.lineWidth = 2;
+      // eyes and nose
+      ctx.beginPath(); ctx.arc(facePixels.le.x, facePixels.le.y, 4, 0, 2*Math.PI); ctx.fill();
+      ctx.beginPath(); ctx.arc(facePixels.re.x, facePixels.re.y, 4, 0, 2*Math.PI); ctx.fill();
+      ctx.beginPath(); ctx.arc(facePixels.no.x, facePixels.no.y, 4, 0, 2*Math.PI); ctx.fill();
+      // line eyes
+      ctx.beginPath(); ctx.moveTo(facePixels.le.x, facePixels.le.y); ctx.lineTo(facePixels.re.x, facePixels.re.y); ctx.stroke();
+      // line eyeMid -> nose
+      const midX = (facePixels.le.x + facePixels.re.x)/2, midY = (facePixels.le.y + facePixels.re.y)/2;
+      ctx.beginPath(); ctx.moveTo(midX, midY); ctx.lineTo(facePixels.no.x, facePixels.no.y); ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawDiagnosticsBlock(d){
+      const ctx = state.ctx;
+      if(!ctx) return;
+      const x = Math.max(12, state.overlay.width - 300);
+      const y = 12;
+      ctx.save();
+      ctx.fillStyle = 'rgba(0,0,0,0.45)';
+      ctx.fillRect(x-8, y-8, 288, 110);
+      ctx.fillStyle = '#e6eef6';
+      ctx.font = '13px Inter, Arial';
+      ctx.fillText(`Tilt: ${d.tiltDeg.toFixed(1)}° (thr ${state.settings.tiltThresholdDeg}°)`, x, y+16);
+      ctx.fillText(`Roll: ${d.rollDeg ? d.rollDeg.toFixed(1) : '—'}° (thr ${state.settings.rollThresholdDeg}°)`, x, y+36);
+      ctx.fillText(`Pitch: ${d.pitchDeg ? d.pitchDeg.toFixed(1) : '—'}° (thr ${state.settings.pitchThresholdDeg}°)`, x, y+56);
+      ctx.fillText(`Nose offset: ${d.headOffset.toFixed(2)} (thr ${state.settings.headThresholdNorm.toFixed(2)})`, x, y+76);
+      ctx.fillStyle = (d.tiltBad || d.rollBad || d.pitchBad || d.headForwardBad) ? 'rgba(239,68,68,0.95)' : 'rgba(34,197,94,0.95)';
+      ctx.fillText((d.tiltBad || d.rollBad || d.pitchBad || d.headForwardBad) ? 'Korrektur nötig' : 'Haltung OK', x+8, y+98);
+      ctx.restore();
+    }
+
+    // -------------------------
+    // Calibration (5s neutral)
+    // -------------------------
+    async function startCalibration(){
+      if(!state.running || !state.detector) { alert('Starte zuerst die Kamera'); return; }
+      setStatus('Kalibriere 5s: Bitte gerade & normal sitzen...', 'neutral');
+      const dur = 5000;
+      const samples = [];
+      const t0 = performance.now();
+      while(performance.now() - t0 < dur){
+        try{
+          // run a quick pose + face sample
+          const poses = state.detector ? await state.detector.estimatePoses(state.video, {maxPoses:1, flipHorizontal:true}) : [];
+          if(poses && poses.length){
+            const p = poses[0];
+            const ls = findKeypoint(p,'left_shoulder'), rs = findKeypoint(p,'right_shoulder');
+            const lh = findKeypoint(p,'left_hip'), rh = findKeypoint(p,'right_hip');
+            if(ls && rs && lh && rh){
+              const midS = midpoint(ls, rs), midH = midpoint(lh, rh);
+              const tilt = Math.abs(Math.atan2(midS.x-midH.x, midS.y-midH.y) * 180/Math.PI);
+              samples.push({tilt});
+            }
+          }
+          // face
+          if(state.latestFaceLandmarks && state.latestFaceLandmarks.length >= 468){
+            const lm = state.latestFaceLandmarks;
+            const w = state.overlay.width, h = state.overlay.height;
+            const le = lm[33], re = lm[263], no = lm[1];
+            const leP = {x:le.x*w, y:le.y*h}; const reP = {x:re.x*w, y:re.y*h}; const noP = {x:no.x*w, y:no.y*h};
+            const roll = Math.abs(Math.atan2(reP.y - leP.y, reP.x - leP.x) * 180/Math.PI);
+            const eyeMidY = (leP.y + reP.y)/2; const eyeDist = Math.hypot(reP.x - leP.x, reP.y - leP.y) || 1;
+            const pitch = Math.abs(Math.atan2(noP.y - eyeMidY, eyeDist) * 180/Math.PI);
+            samples.push({roll, pitch});
+          }
+        } catch(e){ console.warn('Kalibrierung sample error', e); }
+        await new Promise(r=>setTimeout(r, 150));
+      }
+      if(samples.length === 0){ setStatus('Kalibrierung fehlgeschlagen', 'warn'); return; }
+      // compute averages
+      const tiltVals = samples.filter(s=>s.tilt!==undefined).map(s=>s.tilt);
+      const rollVals = samples.filter(s=>s.roll!==undefined).map(s=>s.roll);
+      const pitchVals = samples.filter(s=>s.pitch!==undefined).map(s=>s.pitch);
+      state.calibration = {
+        tiltAvg: tiltVals.length ? tiltVals.reduce((a,b)=>a+b,0)/tiltVals.length : null,
+        rollAvg: rollVals.length ? rollVals.reduce((a,b)=>a+b,0)/rollVals.length : null,
+        pitchAvg: pitchVals.length ? pitchVals.reduce((a,b)=>a+b,0)/pitchVals.length : null
+      };
+      setStatus(`Kalibrierung abgeschlossen`, 'good');
+    }
+
+    // -------------------------
+    // Misc helpers
+    // -------------------------
+    function computeBrightness(video, sample=32){
+      try{
+        const c = document.createElement('canvas'), w = sample, h = Math.max(8, Math.round(video.videoHeight*(sample/video.videoWidth)));
+        c.width = w; c.height = h;
+        const cx = c.getContext('2d');
+        cx.drawImage(video, 0,0,w,h);
+        const img = cx.getImageData(0,0,w,h).data;
+        let sum = 0, count = 0;
+        for(let i=0;i<img.length;i+=4){
+          sum += 0.2126*img[i] + 0.7152*img[i+1] + 0.0722*img[i+2];
+          count++;
+        }
+        return (sum/count)/255;
+      } catch(e){ return 0.5; }
+    }
+
+    // -------------------------
+    // Init
+    // -------------------------
+    window.addEventListener('load', ()=>{
+      // link UI
+      bindUI();
+      // load saved settings
+      loadSettings();
+      updateUIFromSettings();
+      // prepare video & canvas references
+      state.video = document.getElementById('video');
+      state.overlay = document.getElementById('overlay');
+      state.ctx = state.overlay.getContext('2d');
+      // accessibility hints
+      document.getElementById('startBtn').title = 'Start (Tastatur: S)';
+      document.getElementById('stopBtn').title = 'Stop (Tastatur: X)';
+      // keyboard shortcuts
+      window.addEventListener('keydown', (e)=>{
+        if(e.key === 's' || e.key === 'S') document.getElementById('startBtn').click();
+        if(e.key === 'x' || e.key === 'X') document.getElementById('stopBtn').click();
+        if(e.key === 'm' || e.key === 'M') document.getElementById('muteBtn').click();
+      });
     });
-    document.getElementById("stopBtn").addEventListener("click", stopCamera);
-    document.getElementById("muteToggle").addEventListener("change", e => {
-      mute = !e.target.checked;
+
+    // Free resources on page unload
+    window.addEventListener('beforeunload', ()=>{ stopCamera(); });
+
+    // expose beep initializer on start button (resume AudioContext for autoplay policy)
+    document.getElementById('startBtn').addEventListener('click', async ()=>{
+      try{ if(!state.audioCtx) state.audioCtx = new (window.AudioContext || window.webkitAudioContext)(); await state.audioCtx.resume(); } catch(e){}
     });
-    document.getElementById("tiltSlider").addEventListener("input", e => {
-      tiltThreshold = +e.target.value;
-      document.getElementById("tiltVal").innerText = tiltThreshold;
-    });
-    document.getElementById("headSlider").addEventListener("input", e => {
-      headThreshold = +e.target.value;
-      document.getElementById("headVal").innerText = headThreshold.toFixed(2);
-    });
+
+  })();
   </script>
 </body>
 </html>
